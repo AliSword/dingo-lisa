@@ -70,11 +70,18 @@ class ZoomFlowWrapper(FlowWrapper):
 
     def __init__(self, flow, embedding_net, input_dim, context_dim,
                  hidden_dims=(512, 512), full_cov=True, aux_weight=1.0,
-                 max_log_scale=12.0):
+                 max_log_scale=12.0, detach_zoom=False):
         super().__init__(flow, embedding_net)
         self.zoom = ConditionalZoom(input_dim, context_dim, hidden_dims,
                                     full_cov, max_log_scale)
         self.aux_weight = aux_weight
+        # detach_zoom: in training, the main (exact) NLL treats the zoom as a
+        # fixed data-dependent bijection (no gradient to the zoom, and the zoom
+        # does not send gradients into the embedding); the zoom is trained ONLY
+        # by the auxiliary Gaussian term. The flow then minimizes the exact NLL
+        # for whatever zoom it is given, so the posterior target is exact at
+        # all times, and the zoom is not held back by the flow's fit.
+        self.detach_zoom = detach_zoom
 
     def _context(self, *x):
         return self.embedding_net(*x) if self.embedding_net is not None else x[0]
@@ -93,10 +100,19 @@ class ZoomFlowWrapper(FlowWrapper):
     def log_prob_and_aux(self, y, *x):
         """Main log-density and auxiliary Gaussian NLL of the zoom, one pass."""
         c = self._context(*x)
-        z, log_s = self._to_latent(y, c)
-        log_q = self.flow.log_prob(z, c) - log_s.sum(-1)
-        aux_nll = (0.5 * (z ** 2).sum(-1) + log_s.sum(-1)
-                   + 0.5 * z.shape[-1] * math.log(2 * math.pi))
+        if not self.detach_zoom:
+            z, log_s = self._to_latent(y, c)
+            log_q = self.flow.log_prob(z, c) - log_s.sum(-1)
+            z_aux, log_s_aux = z, log_s
+        else:
+            mu, L, log_s_aux = self.zoom.params(c.detach())
+            z_aux = torch.linalg.solve_triangular(
+                L, (y - mu).unsqueeze(-1), upper=False).squeeze(-1)
+            z = torch.linalg.solve_triangular(
+                L.detach(), (y - mu.detach()).unsqueeze(-1), upper=False).squeeze(-1)
+            log_q = self.flow.log_prob(z, c) - log_s_aux.detach().sum(-1)
+        aux_nll = (0.5 * (z_aux ** 2).sum(-1) + log_s_aux.sum(-1)
+                   + 0.5 * z_aux.shape[-1] * math.log(2 * math.pi))
         return log_q, aux_nll
 
     def _from_latent(self, z, c):

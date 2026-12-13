@@ -207,9 +207,21 @@ class BasePosteriorModel(ABC):
         and self.scheduler_kwargs, respectively.
         """
         if self.optimizer_kwargs is not None:
-            self.optimizer = utils.get_optimizer_from_kwargs(
-                self.network.parameters(), **self.optimizer_kwargs
-            )
+            kwargs = dict(self.optimizer_kwargs)
+            zoom_lr = kwargs.pop("zoom_lr", None)
+            net = getattr(self.network, "module", self.network)
+            if zoom_lr is not None and hasattr(net, "zoom"):
+                zoom_ids = {id(p) for p in net.zoom.parameters()}
+                params = [
+                    {"params": [p for p in self.network.parameters()
+                                if id(p) not in zoom_ids]},
+                    {"params": list(net.zoom.parameters()), "lr": zoom_lr},
+                ]
+                print(f"Optimizer: lr {kwargs.get('lr')} for the flow and "
+                      f"embedding, zoom_lr {zoom_lr} for the zoom.")
+            else:
+                params = self.network.parameters()
+            self.optimizer = utils.get_optimizer_from_kwargs(params, **kwargs)
         if self.scheduler_kwargs is not None:
             self.scheduler = utils.get_scheduler_from_kwargs(
                 self.optimizer, **self.scheduler_kwargs

@@ -59,4 +59,8 @@ class NormalizingFlowPosteriorModel(BasePosteriorModel):
         return self.network.sample_and_log_prob(*context, num_samples=num_samples)
 
     def loss(self, theta, *context):
+        net = getattr(self.network, "module", self.network)
+        if hasattr(net, "log_prob_and_aux") and net.aux_weight > 0:
+            log_q, aux_nll = net.log_prob_and_aux(theta, *context)
+            return -log_q.mean() + net.aux_weight * aux_nll.mean()
         return -self.network(theta, *context).mean()

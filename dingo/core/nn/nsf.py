@@ -316,6 +316,7 @@ def create_nsf_with_rb_projection_embedding_net(
     posterior_kwargs: dict,
     embedding_kwargs: dict,
     initial_weights: dict = None,
+    zoom_kwargs: dict = None,
 ):
     """Builds a neural spline flow with an embedding network that consists of a
     reduced basis projection followed by a residual network. Optionally initializes the
@@ -352,7 +353,18 @@ def create_nsf_with_rb_projection_embedding_net(
         **embedding_kwargs
     )
     flow = create_nsf_model(**posterior_kwargs)
-    model = FlowWrapper(flow, embedding_net)
+    if zoom_kwargs:
+        from dingo.core.nn.zoom import ZoomFlowWrapper
+
+        model = ZoomFlowWrapper(
+            flow,
+            embedding_net,
+            input_dim=posterior_kwargs["input_dim"],
+            context_dim=posterior_kwargs["context_dim"],
+            **zoom_kwargs,
+        )
+    else:
+        model = FlowWrapper(flow, embedding_net)
     return model
 
 

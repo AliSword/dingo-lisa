@@ -21,7 +21,9 @@ zoom, so the auxiliary term only selects WHICH zoom (the Gaussian fit of the
 posterior); the target posterior is unchanged. It helps the zoom learn to
 centre and scale instead of leaving that work to the splines.
 """
+import copy
 import math
+import os
 
 import torch
 import torch.nn as nn
@@ -66,11 +68,11 @@ class ConditionalZoom(nn.Module):
 class ZoomFlowWrapper(FlowWrapper):
     """FlowWrapper with a conditional affine zoom in front of the flow.
     State-dict keys of the original FlowWrapper are unchanged; the new
-    parameters live under 'zoom.'."""
+    parameters live under 'zoom.' (and 'zoom_embedding.' for a fixed zoom)."""
 
     def __init__(self, flow, embedding_net, input_dim, context_dim,
                  hidden_dims=(512, 512), full_cov=True, aux_weight=1.0,
-                 max_log_scale=12.0, detach_zoom=False):
+                 max_log_scale=12.0, detach_zoom=False, fixed_zoom_path=None):
         super().__init__(flow, embedding_net)
         self.zoom = ConditionalZoom(input_dim, context_dim, hidden_dims,
                                     full_cov, max_log_scale)
@@ -78,30 +80,61 @@ class ZoomFlowWrapper(FlowWrapper):
         # detach_zoom: in training, the main (exact) NLL treats the zoom as a
         # fixed data-dependent bijection (no gradient to the zoom, and the zoom
         # does not send gradients into the embedding); the zoom is trained ONLY
-        # by the auxiliary Gaussian term. The flow then minimizes the exact NLL
-        # for whatever zoom it is given, so the posterior target is exact at
-        # all times, and the zoom is not held back by the flow's fit.
+        # by the auxiliary Gaussian term.
         self.detach_zoom = detach_zoom
+        # fixed_zoom_path: the zoom is a FROZEN, pre-trained network with its
+        # own frozen embedding (a copy of a previously trained model's
+        # embedding), loaded from this file. It never changes during training,
+        # so the flow learns a stationary problem; the NLL stays exact. If the
+        # file is missing (e.g. at inference on another machine) the weights
+        # come from the model checkpoint's state dict.
+        self.fixed = fixed_zoom_path is not None
+        if self.fixed:
+            self.zoom_embedding = copy.deepcopy(embedding_net)
+            if os.path.exists(fixed_zoom_path):
+                d = torch.load(fixed_zoom_path, map_location="cpu", weights_only=False)
+                self.zoom_embedding.load_state_dict(d["embedding_state_dict"])
+                self.zoom.load_state_dict(d["state_dict"])
+            else:
+                print(f"fixed zoom file {fixed_zoom_path} not found: zoom weights "
+                      f"must come from the checkpoint state dict")
+            for p in list(self.zoom.parameters()) + list(self.zoom_embedding.parameters()):
+                p.requires_grad_(False)
+            self.zoom.eval()
+            self.zoom_embedding.eval()
+
+    def train(self, mode=True):
+        super().train(mode)
+        if getattr(self, "fixed", False):        # frozen zoom: always eval mode
+            self.zoom.eval()
+            self.zoom_embedding.eval()
+        return self
 
     def _context(self, *x):
         return self.embedding_net(*x) if self.embedding_net is not None else x[0]
 
-    def _to_latent(self, y, c):
-        mu, L, log_s = self.zoom.params(c)
+    def _zoom_params(self, c, x):
+        if self.fixed:
+            with torch.no_grad():
+                return self.zoom.params(self.zoom_embedding(*x))
+        return self.zoom.params(c)
+
+    def _to_latent(self, y, c, x):
+        mu, L, log_s = self._zoom_params(c, x)
         z = torch.linalg.solve_triangular(
             L, (y - mu).unsqueeze(-1), upper=False).squeeze(-1)
         return z, log_s
 
     def log_prob(self, y, *x):
         c = self._context(*x)
-        z, log_s = self._to_latent(y, c)
+        z, log_s = self._to_latent(y, c, x)
         return self.flow.log_prob(z, c) - log_s.sum(-1)
 
     def log_prob_and_aux(self, y, *x):
         """Main log-density and auxiliary Gaussian NLL of the zoom, one pass."""
         c = self._context(*x)
-        if not self.detach_zoom:
-            z, log_s = self._to_latent(y, c)
+        if self.fixed or not self.detach_zoom:
+            z, log_s = self._to_latent(y, c, x)
             log_q = self.flow.log_prob(z, c) - log_s.sum(-1)
             z_aux, log_s_aux = z, log_s
         else:
@@ -115,19 +148,19 @@ class ZoomFlowWrapper(FlowWrapper):
                    + 0.5 * z_aux.shape[-1] * math.log(2 * math.pi))
         return log_q, aux_nll
 
-    def _from_latent(self, z, c):
-        mu, L, log_s = self.zoom.params(c)
+    def _from_latent(self, z, c, x):
+        mu, L, log_s = self._zoom_params(c, x)
         y = mu.unsqueeze(1) + torch.einsum("bij,bnj->bni", L, z)
         return y, log_s
 
     def sample(self, *x, num_samples=1):
         c = self._context(*x)
         z = self.flow.sample(num_samples, c)                  # (B, N, D)
-        y, _ = self._from_latent(z, c)
+        y, _ = self._from_latent(z, c, x)
         return y
 
     def sample_and_log_prob(self, *x, num_samples=1):
         c = self._context(*x)
         z, log_qz = self.flow.sample_and_log_prob(num_samples, c)
-        y, log_s = self._from_latent(z, c)
+        y, log_s = self._from_latent(z, c, x)
         return y, log_qz - log_s.sum(-1).unsqueeze(1)

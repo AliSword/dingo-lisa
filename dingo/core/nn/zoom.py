@@ -72,7 +72,8 @@ class ZoomFlowWrapper(FlowWrapper):
 
     def __init__(self, flow, embedding_net, input_dim, context_dim,
                  hidden_dims=(512, 512), full_cov=True, aux_weight=1.0,
-                 max_log_scale=12.0, detach_zoom=False, fixed_zoom_path=None):
+                 max_log_scale=12.0, detach_zoom=False, fixed_zoom_path=None,
+                 context_from_zoom=False):
         super().__init__(flow, embedding_net)
         self.zoom = ConditionalZoom(input_dim, context_dim, hidden_dims,
                                     full_cov, max_log_scale)
@@ -89,6 +90,13 @@ class ZoomFlowWrapper(FlowWrapper):
         # file is missing (e.g. at inference on another machine) the weights
         # come from the model checkpoint's state dict.
         self.fixed = fixed_zoom_path is not None
+        # context_from_zoom (fixed zoom only): the flow is ALSO conditioned on
+        # the zoom's own estimate (mu, log s, off-diagonal of L), so it can learn
+        # corrections relative to the zoom as a function of what the zoom saw.
+        # The flow must then be built with context_dim + zoom_feature_dim
+        # (done in nsf.create_nsf_with_rb_projection_embedding_net).
+        self.context_from_zoom = context_from_zoom
+        assert not context_from_zoom or self.fixed, "context_from_zoom needs a fixed zoom"
         if self.fixed:
             self.zoom_embedding = copy.deepcopy(embedding_net)
             if os.path.exists(fixed_zoom_path):
@@ -113,31 +121,49 @@ class ZoomFlowWrapper(FlowWrapper):
     def _context(self, *x):
         return self.embedding_net(*x) if self.embedding_net is not None else x[0]
 
+    @staticmethod
+    def zoom_feature_dim(input_dim, full_cov=True):
+        return 2 * input_dim + (input_dim * (input_dim - 1) // 2 if full_cov else 0)
+
     def _zoom_params(self, c, x):
         if self.fixed:
             with torch.no_grad():
                 return self.zoom.params(self.zoom_embedding(*x))
         return self.zoom.params(c)
 
-    def _to_latent(self, y, c, x):
+    def _flow_context(self, c, mu, L, log_s):
+        if not self.context_from_zoom:
+            return c
+        feats = [mu, log_s]
+        if self.zoom.full_cov:
+            feats.append(L[:, self.zoom.rows, self.zoom.cols])
+        return torch.cat([c] + [f.detach() for f in feats], dim=-1)
+
+    def _latent_and_context(self, y, *x):
+        c = self._context(*x)
+        mu, L, log_s = self._zoom_params(c, x)
+        z = torch.linalg.solve_triangular(
+            L, (y - mu).unsqueeze(-1), upper=False).squeeze(-1)
+        return z, log_s, self._flow_context(c, mu, L, log_s)
+
+    def _to_latent(self, y, c, x):          # kept for the diagnostic scripts
         mu, L, log_s = self._zoom_params(c, x)
         z = torch.linalg.solve_triangular(
             L, (y - mu).unsqueeze(-1), upper=False).squeeze(-1)
         return z, log_s
 
     def log_prob(self, y, *x):
-        c = self._context(*x)
-        z, log_s = self._to_latent(y, c, x)
-        return self.flow.log_prob(z, c) - log_s.sum(-1)
+        z, log_s, fc = self._latent_and_context(y, *x)
+        return self.flow.log_prob(z, fc) - log_s.sum(-1)
 
     def log_prob_and_aux(self, y, *x):
         """Main log-density and auxiliary Gaussian NLL of the zoom, one pass."""
-        c = self._context(*x)
         if self.fixed or not self.detach_zoom:
-            z, log_s = self._to_latent(y, c, x)
-            log_q = self.flow.log_prob(z, c) - log_s.sum(-1)
+            z, log_s, fc = self._latent_and_context(y, *x)
+            log_q = self.flow.log_prob(z, fc) - log_s.sum(-1)
             z_aux, log_s_aux = z, log_s
         else:
+            c = self._context(*x)
             mu, L, log_s_aux = self.zoom.params(c.detach())
             z_aux = torch.linalg.solve_triangular(
                 L, (y - mu).unsqueeze(-1), upper=False).squeeze(-1)
@@ -148,19 +174,18 @@ class ZoomFlowWrapper(FlowWrapper):
                    + 0.5 * z_aux.shape[-1] * math.log(2 * math.pi))
         return log_q, aux_nll
 
-    def _from_latent(self, z, c, x):
+    def _sample_setup(self, *x):
+        c = self._context(*x)
         mu, L, log_s = self._zoom_params(c, x)
-        y = mu.unsqueeze(1) + torch.einsum("bij,bnj->bni", L, z)
-        return y, log_s
+        return mu, L, log_s, self._flow_context(c, mu, L, log_s)
 
     def sample(self, *x, num_samples=1):
-        c = self._context(*x)
-        z = self.flow.sample(num_samples, c)                  # (B, N, D)
-        y, _ = self._from_latent(z, c, x)
-        return y
+        mu, L, _, fc = self._sample_setup(*x)
+        z = self.flow.sample(num_samples, fc)                 # (B, N, D)
+        return mu.unsqueeze(1) + torch.einsum("bij,bnj->bni", L, z)
 
     def sample_and_log_prob(self, *x, num_samples=1):
-        c = self._context(*x)
-        z, log_qz = self.flow.sample_and_log_prob(num_samples, c)
-        y, log_s = self._from_latent(z, c, x)
+        mu, L, log_s, fc = self._sample_setup(*x)
+        z, log_qz = self.flow.sample_and_log_prob(num_samples, fc)
+        y = mu.unsqueeze(1) + torch.einsum("bij,bnj->bni", L, z)
         return y, log_qz - log_s.sum(-1).unsqueeze(1)

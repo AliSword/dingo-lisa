@@ -352,7 +352,15 @@ def create_nsf_with_rb_projection_embedding_net(
     embedding_net = create_enet_with_projection_layer_and_dense_resnet(
         **embedding_kwargs
     )
-    flow = create_nsf_model(**posterior_kwargs)
+    if zoom_kwargs and zoom_kwargs.get("context_from_zoom"):
+        from dingo.core.nn.zoom import ZoomFlowWrapper
+
+        n_extra = ZoomFlowWrapper.zoom_feature_dim(
+            posterior_kwargs["input_dim"], zoom_kwargs.get("full_cov", True))
+        flow = create_nsf_model(**dict(
+            posterior_kwargs, context_dim=posterior_kwargs["context_dim"] + n_extra))
+    else:
+        flow = create_nsf_model(**posterior_kwargs)
     if zoom_kwargs:
         from dingo.core.nn.zoom import ZoomFlowWrapper
 
